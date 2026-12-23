@@ -17,7 +17,8 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$CtrlSubnet = "10.20.0.0/24"
+    [string]$CtrlSubnet = "10.20.0.0/24",
+    [string]$LabId      # ラボごとに規則を分け、他のラボの許可範囲を上書きしない
 )
 $ErrorActionPreference = "Stop"
 function Log($m){ Write-Host "  [winrm] $m" -ForegroundColor DarkCyan }
@@ -41,7 +42,7 @@ $auth = Get-Item WSMan:\localhost\Service\Auth\Negotiate
 if ($auth.Value -ne $true) { Set-Item WSMan:\localhost\Service\Auth\Negotiate -Value $true; $changed = $true }
 
 # ファイアウォール: 制御 VM サブネットからのみ 5985 を許可
-$ruleName = "NestedLab-WinRM-HTTP-In"
+$ruleName = if ($LabId) { "NestedLab-WinRM-HTTP-In-$LabId" } else { "NestedLab-WinRM-HTTP-In" }
 $rule = Get-NetFirewallRule -Name $ruleName -ErrorAction SilentlyContinue
 if (-not $rule) {
     Log "ファイアウォール規則を作成 ($CtrlSubnet -> 5985)"

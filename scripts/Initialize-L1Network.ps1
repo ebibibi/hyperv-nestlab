@@ -19,18 +19,13 @@
   L1 (1段目/ホスト) の言語は英語固定方針のため、ここでは言語に依存しない API のみ使う。
 
 .PARAMETER VMName        L1 VM 名 (既定: build/resolved.json の l1.name)
-.PARAMETER Switch        L1 を接続する L0 スイッチ (既定 CtrlNAT)
-.PARAMETER Subnet/HostIp CtrlNAT のサブネットとゲートウェイ (L0 側 IP)
-.PARAMETER IPCidr        L1 に割り当てる静的 IP (既定 10.20.0.20/24)
+.PARAMETER ModelPath     確定モデル。L0 スイッチ・サブネット・L1 の静的 IP はこの中の lab から決まる
 .PARAMETER L1User/L1Password  PowerShell Direct 資格情報 (既定: golden の管理者)
 #>
 [CmdletBinding()]
 param(
     [string]$VMName,
-    [string]$Switch   = "CtrlNAT",
-    [string]$Subnet   = "10.20.0.0/24",
-    [string]$HostIp   = "10.20.0.1",
-    [string]$IPCidr   = "10.20.0.20/24",
+    [string]$ModelPath,        # 確定モデル (既定 build/resolved.json)
     [string[]]$Dns    = @("1.1.1.1","8.8.8.8"),
     [string]$L1User   = "Administrator",
     [string]$L1Password = "P@ssw0rd-Lab-Change!",
@@ -41,17 +36,21 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 . (Join-Path $RepoRoot "scripts\HyperVLab.psm1.ps1")
 function Log($m){ Write-Host "  [l1net] $m" -ForegroundColor DarkCyan }
 
+if (-not $ModelPath) { $ModelPath = Join-Path $RepoRoot "build\resolved.json" }
+$lab = Get-LabContext -ModelPath $ModelPath
+$Switch = $lab.ctrl_switch; $Subnet = $lab.ctrl_subnet; $HostIp = $lab.host_ip
+$IPCidr = "$($lab.l1_ip)/$($Subnet.Split('/')[1])"
+
 if (-not $VMName) {
-    $model = Join-Path $RepoRoot "build\resolved.json"
-    if (Test-Path $model) { $VMName = (Get-Content $model -Raw | ConvertFrom-Json).l1.name }
+    if (Test-Path $ModelPath) { $VMName = (Get-Content $ModelPath -Raw | ConvertFrom-Json).l1.name }
     if (-not $VMName) { throw "VMName を解決できません。-VMName を指定してください。" }
 }
 $vm = Get-VM -Name $VMName -ErrorAction SilentlyContinue
 if (-not $vm) { throw "L1 VM '$VMName' が存在しません。" }
 
 # --- L0: CtrlNAT を確保し L1 を接続 ---
-Ensure-NatNetwork -SwitchName $Switch -Subnet $Subnet -HostIp $HostIp | Out-Null
-Log "CtrlNAT ($Subnet, gw $HostIp) を確保"
+Ensure-ControlNetwork -Lab $lab | Out-Null
+Log "$Switch ($Subnet, gw $HostIp) を確保"
 
 $na = Get-VMNetworkAdapter -VMName $VMName | Select-Object -First 1
 if (-not $na) { throw "L1 に仮想 NIC がありません。" }

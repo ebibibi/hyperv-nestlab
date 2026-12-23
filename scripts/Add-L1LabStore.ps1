@@ -26,6 +26,7 @@
 [CmdletBinding()]
 param(
     [string]$VMName,
+    [string]$ModelPath,        # 確定モデル (既定 build/resolved.json)
     [int]$SizeGB = 300,
     [string]$DriveLetter = "L",
     [string]$L1User = "Administrator",
@@ -41,8 +42,8 @@ $mod = Join-Path $RepoRoot "scripts\HyperVLab.psm1.ps1"
 if (Test-Path $mod) { . $mod }
 
 if (-not $VMName) {
-    $model = Join-Path $RepoRoot "build\resolved.json"
-    if (Test-Path $model) { $VMName = (Get-Content $model -Raw | ConvertFrom-Json).l1.name }
+    if (-not $ModelPath) { $ModelPath = Join-Path $RepoRoot "build\resolved.json" }
+    if (Test-Path $ModelPath) { $VMName = (Get-Content $ModelPath -Raw | ConvertFrom-Json).l1.name }
     if (-not $VMName) { throw "VMName を解決できません。-VMName を指定してください。" }
 }
 $vm = Get-VM -Name $VMName -ErrorAction SilentlyContinue

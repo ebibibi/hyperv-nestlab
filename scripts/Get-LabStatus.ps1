@@ -14,15 +14,20 @@
   "built": false instead of failing. Problems that do not stop the report (L1 unreachable, timeout)
   are listed in "errors".
 
+.PARAMETER LabId  Report the lab created with bootstrap.ps1 -LabId <id> (build/<id>/resolved.json).
+
 .EXAMPLE
   pwsh -NoProfile -File .\scripts\Get-LabStatus.ps1
+.EXAMPLE
+  pwsh -NoProfile -File .\scripts\Get-LabStatus.ps1 -LabId lab2
 .EXAMPLE
   pwsh -NoProfile -File .\scripts\Get-LabStatus.ps1 -IncludeL2 -L2TimeoutSec 30
 #>
 [CmdletBinding()]
 param(
     [string]$ModelPath,
-    [string]$ControlNodeName = "nested-lab-ctrl",
+    [string]$LabId,
+    [string]$ControlNodeName,
     [switch]$IncludeL2,
     [int]$L2TimeoutSec = 60,
     [string]$L1User = "Administrator",
@@ -33,7 +38,8 @@ $ProgressPreference = "SilentlyContinue"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
-if (-not $ModelPath) { $ModelPath = Join-Path $RepoRoot "build\resolved.json" }
+. (Join-Path $RepoRoot "scripts\HyperVLab.psm1.ps1")
+if (-not $ModelPath) { $ModelPath = Join-Path (Get-LabBuildDir -RepoRoot $RepoRoot -LabId $LabId) "resolved.json" }
 
 $errors = New-Object System.Collections.Generic.List[string]
 
@@ -67,6 +73,8 @@ if (Test-Path $ModelPath) {
     try { $model = Get-Content $ModelPath -Raw -Encoding UTF8 | ConvertFrom-Json }
     catch { $errors.Add("resolved.json を読めません: $($_.Exception.Message)") }
 }
+$lab = if ($model -and $model.lab) { $model.lab } else { Get-LabContext -LabId $LabId }
+if (-not $ControlNodeName) { $ControlNodeName = $lab.control_node }
 $l1Name = if ($model) { [string]$model.l1.name } else { $null }
 $l2Specs = if ($model) { @($model.vms) } else { @() }
 
@@ -161,6 +169,7 @@ if ($model) {
 
 $doc = [ordered]@{
     schema       = 1
+    lab_id       = if ($lab.id) { [string]$lab.id } else { $null }
     generated_at = (Get-Date).ToString("o")
     host         = [ordered]@{ name = [Environment]::MachineName; hyperv = $hyperv }
     built        = [bool]$model

@@ -54,3 +54,4 @@ Windows golden / S2D まわりの**汎用ノウハウ集**でもあります。
 | [0032](0032-image-bcdboot-fails-on-host.md) | Windows 11 イメージの bcdboot がホスト上で失敗する | イメージ側が失敗したらホスト側の bcdboot で構成する |
 | [0033](0033-windows-11-eval-activation-and-winrm.md) | Windows 11 評価版が 1 時間で落ち、WinRM にも届かない | 構成の最初に `slmgr /ato`、WinRM は遅延なしの自動起動にする |
 | [0034](0034-win-updates-connection-refused-on-reboot.md) | `win_updates` が再起動中に接続を失って失敗する | 更新後の追加再起動を前提に、ラウンド制と `rescue` で続行する |
+| [0035](0035-winnat-single-prefix-per-host.md) | WinNAT supports one internal prefix per host, so labs cannot each have a NAT | Share one wide NAT; separate only switches and subnets |

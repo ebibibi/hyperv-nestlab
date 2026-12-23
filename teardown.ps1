@@ -9,11 +9,12 @@
   ディスク (OS + labstore) を消せば L2 もまとめて消える (個別操作は不要)。
 
   既定で残すもの (再構築を速くするため):
-    - CtrlNAT 仮想スイッチ / NetNat      … -IncludeSwitch で削除
+    - CtrlNAT 仮想スイッチ / NetNat      … -IncludeSwitch で削除 (他のラボと共有中の NAT は残す)
     - build/ の成果物 (SSH 鍵 / resolved.json / host-cred.json) … -IncludeBuild で削除
 
   破壊的操作なので、-Force を付けない限り 'yes' の入力を求める。
 
+.PARAMETER LabId            bootstrap.ps1 -LabId で作ったラボだけを対象にする (build/<LabId>)。
 .PARAMETER KeepControlNode  制御 VM (nested-lab-ctrl) を残す。
 .PARAMETER IncludeSwitch    CtrlNAT スイッチと NetNat も削除する (完全クリーン)。
 .PARAMETER IncludeBuild     build/ の成果物 (鍵・resolved.json 等) も削除する。
@@ -22,6 +23,8 @@
 .EXAMPLE
   .\teardown.ps1                       # 確認の上 L1(+L2) と制御 VM を削除
 .EXAMPLE
+  .\teardown.ps1 -LabId lab2 -IncludeSwitch -IncludeBuild   # lab2 だけを完全削除
+.EXAMPLE
   .\teardown.ps1 -KeepControlNode -Force
 .EXAMPLE
   .\teardown.ps1 -IncludeSwitch -IncludeBuild -Force   # スイッチ/成果物まで完全削除
@@ -29,10 +32,11 @@
 [CmdletBinding()]
 param(
     [string]$ModelPath,
-    [string]$ControlNodeName = "nested-lab-ctrl",
+    [string]$LabId,
+    [string]$ControlNodeName,
     # L0 switch of the control network (control-node/Ensure-ControlNode.ps1). Not l1.nat.switch,
     # which is the NAT switch inside the L1 and does not exist on L0.
-    [string]$SwitchName = "CtrlNAT",
+    [string]$SwitchName,
     [switch]$KeepControlNode,
     [switch]$IncludeSwitch,
     [switch]$IncludeBuild,
@@ -44,10 +48,16 @@ $RepoRoot = $PSScriptRoot
 . (Join-Path $RepoRoot "scripts\HyperVLab.psm1.ps1")
 function Log($m){ Write-Host "  [teardown] $m" -ForegroundColor DarkCyan }
 
-if (-not $ModelPath) { $ModelPath = Join-Path $RepoRoot "build\resolved.json" }
+$buildDir = Get-LabBuildDir -RepoRoot $RepoRoot -LabId $LabId
+if (-not $ModelPath) { $ModelPath = Join-Path $buildDir "resolved.json" }
+$lab = Get-LabContext -ModelPath $ModelPath -LabId $LabId
+# 別のラボのモデルを渡されたまま進むと、名前と build の対象が食い違う
+if ([string]$lab.id -ne [string]$LabId) { throw "$ModelPath は lab_id '$($lab.id)' のモデルです。-LabId を合わせてください。" }
+if (-not $ControlNodeName) { $ControlNodeName = $lab.control_node }
+if (-not $SwitchName) { $SwitchName = $lab.ctrl_switch }
 
 # resolved.json から L1 名 / スイッチ名 / L2 名を取得 (無ければ既定にフォールバック)
-$l1Name = $null; $switchName = $SwitchName; $l2Names = @()
+$l1Name = $null; $l2Names = @()
 if (Test-Path $ModelPath) {
     $m = Get-Content $ModelPath -Raw | ConvertFrom-Json
     $l1Name = $m.l1.name
@@ -72,12 +82,12 @@ if ($l1Name) {
     Write-Host "  L1 VM        : (モデル不明 — resolved.json なし)" -ForegroundColor Yellow
 }
 if (-not $KeepControlNode) { Write-Host ("  制御 VM      : {0}" -f $ControlNodeName) }
-if ($IncludeSwitch)        { Write-Host ("  NAT スイッチ : {0} (+ {0}-NAT)" -f $switchName) }
-if ($IncludeBuild)         { Write-Host ("  成果物       : {0}\build (鍵 / resolved.json / host-cred.json)" -f $RepoRoot) }
+if ($IncludeSwitch)        { Write-Host ("  NAT スイッチ : {0} (+ 他のラボが使っていない NAT)" -f $SwitchName) }
+if ($IncludeBuild)         { Write-Host ("  成果物       : {0} (鍵 / resolved.json / host-cred.json)" -f $buildDir) }
 if (-not $vmTargets -and -not $IncludeSwitch -and -not $IncludeBuild) {
     Write-Host "  (削除対象が見つかりませんでした。既に削除済みかもしれません)" -ForegroundColor Yellow
 }
-if (-not $IncludeSwitch) { Write-Host "  ※ CtrlNAT スイッチは残します (-IncludeSwitch で削除)" -ForegroundColor DarkGray }
+if (-not $IncludeSwitch) { Write-Host "  ※ $SwitchName スイッチは残します (-IncludeSwitch で削除)" -ForegroundColor DarkGray }
 if (-not $IncludeBuild)  { Write-Host "  ※ build/ の成果物は残します (-IncludeBuild で削除)" -ForegroundColor DarkGray }
 Write-Host "========================================" -ForegroundColor Magenta
 
@@ -101,14 +111,19 @@ foreach ($name in $vmTargets) {
 
 # --- NAT スイッチ (任意) ---
 if ($IncludeSwitch) {
-    [void](Remove-NatNetwork -SwitchName $switchName)
-    Log "NAT スイッチ削除: $switchName (+ $switchName-NAT)"
+    [void](Remove-NatNetwork -SwitchName $SwitchName)
+    Log "NAT スイッチ削除: $SwitchName"
 }
 
 # --- build 成果物 (任意) ---
 if ($IncludeBuild) {
-    $buildDir = Join-Path $RepoRoot "build"
-    if (Test-Path $buildDir) { Remove-Item $buildDir -Recurse -Force -ErrorAction SilentlyContinue; Log "build/ を削除" }
+    if ($LabId) {
+        # 資格情報ファイルと一緒に、このラボ専用の管理者ユーザーと WinRM の許可も片付ける
+        & (Join-Path $RepoRoot "scripts\Ensure-LabServiceUser.ps1") -RepoRoot $RepoRoot -ModelPath $ModelPath -User $lab.service_user -Remove
+        Remove-NetFirewallRule -Name "NestedLab-WinRM-HTTP-In-$LabId" -ErrorAction SilentlyContinue
+    }
+    Remove-LabBuild -BuildDir $buildDir
+    Log "成果物を削除: $buildDir"
 }
 
 Write-Host ""

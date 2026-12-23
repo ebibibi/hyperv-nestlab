@@ -174,6 +174,31 @@ L0、L1、全Windows L2には、`configure_windows_baseline.yml` が最新stable
 .\teardown.ps1 -Force
 .\teardown.ps1 -IncludeSwitch -IncludeBuild -Force
 ```
+
+### 1 台のホストに複数のラボを置く
+
+`-LabId` (英小文字・数字・ハイフン、10 文字以内) を付けると、別のラボとして作れます。省略すれば従来どおりの単一ラボです。
+
+```powershell
+.\bootstrap.ps1 -L1 l1\standard-host.yml -L2 l2\minimal-windows.yml -LabId lab2
+.\scripts\Get-LabStatus.ps1 -LabId lab2
+.\teardown.ps1 -LabId lab2 -IncludeSwitch -IncludeBuild
+```
+
+| ラボごとに分かれるもの | `-LabId lab2` の例 |
+|---|---|
+| L0 上の VM | `lab2-nested-lab-01` / `lab2-nested-lab-ctrl` |
+| L0 スイッチと制御サブネット | `lab2-CtrlNAT` / `10.20.1.0/24` (空いている番号を自動で割り当て、以後は固定) |
+| 成果物 (鍵・確定モデル・資格情報) | `build/lab2/` |
+| ホストのサービスユーザーと WinRM の許可 | `nestedlab-lab2` / `NestedLab-WinRM-HTTP-In-lab2` |
+
+- L0 の NAT だけは全ラボで共有します (`NestLab-NAT`, `10.20.0.0/16`)。Windows の NAT は 1 ホストに 1 つしか持てないためです
+  ([`KB/0035`](KB/0035-winnat-single-prefix-per-host.md))。`-LabId` 無しのラボが先にあると、その `CtrlNAT-NAT` を
+  共有 NAT に置き換えるので、既存ラボの外向き通信が一瞬切れます。
+- ラボ間の通信は遮断していません。分離が必要な検証では、ホストのファイアウォールで止めてください。
+- Azure Arc を使うラボでは、`New-ArcOnboarding.ps1 -OutFile build\lab2\arc-cred.json` で資格情報を置きます。
+- **実機では未確認です。** 名前・割り当て・NAT の共有は、Hyper-V のコマンドを模擬したテストでのみ確かめています。
+
 削除後に `bootstrap.ps1` を実行すれば、まっさらから再構築できます。
 
 完了すると、建った環境への接続先・資格情報・接続例が一覧表示されます

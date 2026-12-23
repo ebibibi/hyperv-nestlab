@@ -9,11 +9,15 @@
   see a per-user Python. This script handles all three: it registers a scheduled task as the
   current user, passes the Python folder explicitly, and gives bootstrap an empty stdin.
 
+  With -LabId the files are under build\<LabId> and the task has its own name. Base images in assets/
+  are shared: let the first build finish preparing them before starting another lab.
+
   Poll build\bootstrap.status. It always ends with EXITCODE=<n> and DONE, including on failure,
   because bootstrap runs as a child process. Output is in build\bootstrap.log.
 
 .PARAMETER L1        L1 declaration, relative to the repository.
 .PARAMETER L2        L2 declaration, relative to the repository.
+.PARAMETER LabId     Lab to build when the host holds more than one (see bootstrap.ps1 -LabId).
 .PARAMETER Rebuild   Run teardown.ps1 -Force first. It removes the L1 and control VM of the current model.
 .PARAMETER DryRun    Pass -DryRun to bootstrap.
 
@@ -26,14 +30,16 @@ param(
     [Parameter(Mandatory)][string]$L2,
     [switch]$Rebuild,
     [switch]$DryRun,
-    [string]$TaskName = "nestlab-bootstrap",
+    [string]$LabId,
+    [string]$TaskName = $(if ($LabId) { "nestlab-bootstrap-$LabId" } else { "nestlab-bootstrap" }),
     # Internal: set by the scheduled task.
     [switch]$Run,
     [string]$PythonDir
 )
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
-$build = Join-Path $root "build"
+. (Join-Path $root "scripts\HyperVLab.psm1.ps1")
+$build = Get-LabBuildDir -RepoRoot $root -LabId $LabId
 New-Item -ItemType Directory -Force -Path $build | Out-Null
 $status = Join-Path $build "bootstrap.status"
 $pwsh = (Get-Process -Id $PID).Path
@@ -48,6 +54,7 @@ if (-not $Run) {
         "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", "`"$PSCommandPath`"", "-Run",
         "-L1", "`"$L1`"", "-L2", "`"$L2`"", "-PythonDir", "`"$(Split-Path -Parent $python.Source)`""
     )
+    if ($LabId) { $arguments += @("-LabId", $LabId) }
     if ($Rebuild) { $arguments += "-Rebuild" }
     if ($DryRun) { $arguments += "-DryRun" }
 
@@ -82,12 +89,15 @@ try {
     }
 
     if ($Rebuild) {
-        $teardown = Invoke-Child "teardown" @((Join-Path $root "teardown.ps1"), "-Force")
+        $teardownArguments = @((Join-Path $root "teardown.ps1"), "-Force")
+        if ($LabId) { $teardownArguments += @("-LabId", $LabId) }
+        $teardown = Invoke-Child "teardown" $teardownArguments
         Write-Status "TEARDOWN=$teardown $(Get-Date -Format o)"
         if ($teardown -ne 0) { $exitCode = $teardown; return }
     }
 
     $bootstrapArguments = @((Join-Path $root "bootstrap.ps1"), "-L1", $L1, "-L2", $L2)
+    if ($LabId) { $bootstrapArguments += @("-LabId", $LabId) }
     if ($DryRun) { $bootstrapArguments += "-DryRun" }
     $exitCode = Invoke-Child "bootstrap" $bootstrapArguments
 }

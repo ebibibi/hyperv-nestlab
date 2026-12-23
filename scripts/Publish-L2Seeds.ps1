@@ -25,7 +25,7 @@ param(
 $ErrorActionPreference = "Stop"
 function Log($m){ Write-Host "  [seeds] $m" -ForegroundColor DarkCyan }
 if (-not $Model) { $Model = Join-Path $RepoRoot "build\resolved.json" }
-if (-not $SshPubKeyPath) { $SshPubKeyPath = Join-Path $RepoRoot "build\ssh\id_ed25519.pub" }
+if (-not $SshPubKeyPath) { $SshPubKeyPath = Join-Path (Split-Path -Parent $Model) "ssh\id_ed25519.pub" }
 if (-not (Test-Path $Model)) { throw "resolved model がありません: $Model" }
 if (-not (Test-Path $SshPubKeyPath)) { throw "SSH 公開鍵がありません: $SshPubKeyPath (制御VM作成で生成されます)" }
 
@@ -42,7 +42,7 @@ if (-not $linux) { Log "Linux L2 はありません。何もしません。"; ex
 
 # シードをローカル生成
 $seedScript = Join-Path $RepoRoot "scripts\New-CloudInitSeed.ps1"
-$localSeedDir = Join-Path $RepoRoot "build\seeds"
+$localSeedDir = Join-Path (Split-Path -Parent $Model) "seeds"
 New-Item -ItemType Directory -Force -Path $localSeedDir | Out-Null
 $made = @()
 foreach ($vm in $linux) {
