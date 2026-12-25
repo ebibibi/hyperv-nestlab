@@ -23,10 +23,11 @@ param(
     [string]$User = "labadmin",
     [string[]]$Push = @(),
     [string]$Command,
-    [int]$ConnectTimeout = 8
+    [int]$ConnectTimeout = 8,
+    [string]$BuildDir = (Join-Path $RepoRoot "build")   # ラボの成果物フォルダ (SSH 鍵の場所)
 )
 $ErrorActionPreference = "Stop"
-$key = Join-Path $RepoRoot "build\ssh\id_ed25519"
+$key = Join-Path $BuildDir "ssh\id_ed25519"
 if (-not (Test-Path $key)) { throw "SSH 鍵が見つかりません: $key (先に制御ノードを構築してください)" }
 
 $sshOpts = @("-i", $key,

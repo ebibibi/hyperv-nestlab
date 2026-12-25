@@ -60,6 +60,15 @@ ARC_AGENT_DEFAULTS = {
     "linux_install_script_url": "https://aka.ms/azcmagent",
 }
 
+# L0 の制御ネットワーク。WinNAT は 1 ホストに 1 つの NAT プレフィックスしか持てない (KB/0035) ため、
+# lab_id 付きのラボは /16 の NAT を共有し、その中の /24 を 1 つずつ使う。lab_id 無しは従来どおり .0。
+CTRL_NAT_PREFIX = ipaddress.ip_network("10.20.0.0/16")
+DEFAULT_CTRL_SUBNET = ipaddress.ip_network("10.20.0.0/24")
+# 10 文字まで: ホストのローカルユーザー名 "nestedlab-<lab_id>" が Windows の上限 20 文字に収まる長さ。
+LAB_ID_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,8}[a-z0-9])?")
+# lab_id 無しのラボが build/ 直下で使っているディレクトリ名
+RESERVED_LAB_IDS = {"ssh", "seeds"}
+
 LINUX_RE = re.compile(r"ubuntu|debian|linux|rocky|alma", re.I)
 
 
@@ -145,6 +154,75 @@ def resolve_dns(spec, dns_default):
     return list(DEFAULT_L2_DNS)
 
 
+def check_lab_id(lab_id):
+    if not LAB_ID_RE.fullmatch(lab_id):
+        raise ConfigError(
+            f"lab_id '{lab_id}' は使えません。英小文字・数字・ハイフンで 10 文字以内 (先頭と末尾は英数字) にしてください。"
+        )
+    if lab_id in RESERVED_LAB_IDS:
+        raise ConfigError(f"lab_id '{lab_id}' は build/ の既存ディレクトリ名と衝突するため使えません。")
+
+
+def recorded_ctrl_subnets(build_root):
+    """build/<lab_id>/resolved.json に記録済みの制御サブネットを {lab_id: network} で返す。"""
+    found = {}
+    for path in sorted(Path(build_root).glob("*/resolved.json")):
+        try:
+            lab = json.loads(path.read_text(encoding="utf-8"))["lab"]
+            found[path.parent.name] = ipaddress.ip_network(lab["ctrl_subnet"])
+        except (ValueError, KeyError, TypeError) as e:
+            # 読めないまま割り当てると、使用中のサブネットを二重に渡しうる
+            raise ConfigError(f"既存ラボの制御サブネットを読めません ({path}): {e}")
+    return found
+
+
+def allocate_ctrl_subnet(lab_id, build_root, avoid=(), requested=None):
+    """ラボの制御サブネット (/24) を決める。指定 > 前回の割り当て > 空いている最小の番号。"""
+    recorded = recorded_ctrl_subnets(build_root)
+    own = recorded.pop(lab_id, None)
+    try:
+        used = list(recorded.values()) + [ipaddress.ip_network(a, strict=False) for a in avoid]
+        wanted = ipaddress.ip_network(requested) if requested else own
+    except ValueError as e:
+        raise ConfigError(f"サブネットの指定が不正です: {e}")
+
+    def conflict(net):
+        return next((u for u in used if net.overlaps(u)), None)
+
+    if wanted:
+        if wanted.prefixlen != 24 or not wanted.subnet_of(CTRL_NAT_PREFIX) or wanted == DEFAULT_CTRL_SUBNET:
+            raise ConfigError(
+                f"制御サブネット {wanted} は使えません。{CTRL_NAT_PREFIX} の中の /24 "
+                f"({DEFAULT_CTRL_SUBNET} は lab_id 無しのラボ用) を指定してください。"
+            )
+        hit = conflict(wanted)
+        # 前回の番号が別のラボに使われていたら振り直す (自分のスイッチが残っていれば requested で来る)
+        if hit and requested:
+            raise ConfigError(f"制御サブネット {wanted} は使用中のネットワーク {hit} と重なっています。")
+        if not hit:
+            return wanted
+
+    for net in CTRL_NAT_PREFIX.subnets(new_prefix=24):
+        if net != DEFAULT_CTRL_SUBNET and not conflict(net):
+            return net
+    raise ConfigError(f"{CTRL_NAT_PREFIX} に空いている /24 がありません。")
+
+
+def make_lab(lab_id=None, ctrl_subnet=DEFAULT_CTRL_SUBNET):
+    """L0 上でラボごとに分ける名前とアドレス。スクリプトは Get-LabContext でこれを読む。"""
+    prefix = f"{lab_id}-" if lab_id else ""
+    return {
+        "id": lab_id,
+        "control_node": f"{prefix}nested-lab-ctrl",
+        "ctrl_switch": f"{prefix}CtrlNAT",
+        "ctrl_subnet": str(ctrl_subnet),
+        "host_ip": str(ctrl_subnet[1]),
+        "control_ip": str(ctrl_subnet[10]),
+        "l1_ip": str(ctrl_subnet[20]),
+        "service_user": f"nestedlab-{lab_id}" if lab_id else "nestedlab-svc",
+    }
+
+
 def make_disks(spec, data_disks):
     disks = [{"role": "os", "size_gb": spec.get("disk_gb", DEFAULT_OS_DISK_GB)}]
     if data_disks:
@@ -153,7 +231,8 @@ def make_disks(spec, data_disks):
     return disks
 
 
-def resolve(l1, l2):
+def resolve(l1, l2, lab=None):
+    lab = lab or make_lab()
     l1h = l1["l1_host"]
     nat = l1h["network"]["nat"]
     switch = nat["switch"]
@@ -373,8 +452,10 @@ def resolve(l1, l2):
         images_needed.append({"kind": "linux", "vhdx": ubuntu_basename})
 
     model = {
+        "lab": lab,
         "l1": {
-            "name": l1h["name"],
+            # L1 は L0 上の VM なので lab_id で名前を分ける。L2 は L1 の中にあり衝突しない。
+            "name": f"{lab['id']}-{l1h['name']}" if lab["id"] else l1h["name"],
             "cpu": l1h["cpu"],
             "memory_gb": l1h["memory_gb"],
             "nested": l1h.get("nested", True),
@@ -385,7 +466,7 @@ def resolve(l1, l2):
             "language": L1_LANG,
             "l0_switch": l1h.get("l0_switch", "Default Switch"),
             "nat": {"switch": switch, "subnet": str(subnet), "host_ip": gw},
-            "management_ip": "10.20.0.20",
+            "management_ip": lab["l1_ip"],
         },
         "domain": domain,
         "azure_arc": azure_arc,
@@ -493,14 +574,27 @@ def main():
     ap.add_argument("--l2", required=True, help="L2 定義ファイル")
     ap.add_argument("--validate-only", action="store_true", help="検証のみ (展開結果を出力しない)")
     ap.add_argument("--out", help="確定モデルの出力先 (省略時は stdout)")
+    ap.add_argument("--lab-id", help="1 台のホストに複数のラボを置くときの識別子 (省略時は従来の単一ラボ)")
+    ap.add_argument("--ctrl-subnet", help="lab_id のラボが使う制御サブネット (省略時は自動割り当て)")
+    ap.add_argument("--avoid-subnet", action="append", default=[], help="自動割り当てで避けるサブネット (複数可)")
+    ap.add_argument("--build-root", default=str(REPO / "build"), help="既存ラボの割り当てを探す場所")
     args = ap.parse_args()
 
     try:
+        if args.ctrl_subnet and not args.lab_id:
+            raise ConfigError("--ctrl-subnet は --lab-id と一緒に指定してください。")
+        lab = None
+        if args.lab_id:
+            check_lab_id(args.lab_id)
+            lab = make_lab(
+                args.lab_id,
+                allocate_ctrl_subnet(args.lab_id, args.build_root, args.avoid_subnet, args.ctrl_subnet),
+            )
         l1 = load_yaml(args.l1)
         l2 = load_yaml(args.l2)
         validate_schema(l1, "l1.schema.json", "L1")
         validate_schema(l2, "l2.schema.json", "L2")
-        model = resolve(l1, l2)
+        model = resolve(l1, l2, lab)
     except ConfigError as e:
         print(f"NG: 設定エラー\n{e}", file=sys.stderr)
         return 2

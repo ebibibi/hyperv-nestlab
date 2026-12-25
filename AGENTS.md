@@ -40,6 +40,8 @@
   - **IP+WinRM が整った後の L1/L2 内部** … **Ansible** (制御VM→WinRM)。`setup_l1` (Hyper-V役割+LabNAT) /
     `create_l2` (L2作成) / `create_cluster` (Failover Cluster+S2D, CredSSP)。
 - ネットワーク: L1 は CtrlNAT(10.20.0.0/24, L1=10.20.0.20)。L2 は LabNAT(10.10.0.0/24)。
+- 複数ラボ: `-LabId` を付けると名前・制御サブネット・`build/<LabId>/` が分かれる。L0 の名前とアドレスは
+  確定モデルの `lab` が正で、スクリプトは `Get-LabContext` で読む (固定値を書き足さない)。NAT だけは共有 (KB/0035)。
 
 ## トラブル時は `KB/` を読む（ハマりどころ集）
 

@@ -16,13 +16,9 @@
 param(
     [string]$RepoRoot = (Split-Path -Parent $PSScriptRoot),
     [string]$Model,
-    [string]$Name = "nested-lab-ctrl",
+    [string]$Name,                 # 以下の名前とアドレスは、省略時に確定モデルの lab から決まる
     [int]$Cpu = 2,
     [int]$MemoryGB = 6,   # Ansible/Kerberos ツールチェーン(pywinrm[kerberos]のビルド・playbook実行)で 4GB だと枯渇しやすい (KB/0011)
-    [string]$Switch = "CtrlNAT",
-    [string]$Subnet = "10.20.0.0/24",
-    [string]$HostIp = "10.20.0.1",
-    [string]$IPCidr = "10.20.0.10/24",
     [string]$AnsibleVersion = "2.17.5",
     [switch]$WaitReady,
     [int]$TimeoutSec = 600
@@ -31,14 +27,19 @@ $ErrorActionPreference = "Stop"
 . (Join-Path $RepoRoot "scripts\HyperVLab.psm1.ps1")
 
 function Log($m){ Write-Host "  [ctrl] $m" -ForegroundColor DarkCyan }
-$ip = $IPCidr.Split('/')[0]
+$buildDir = if ($Model) { Split-Path -Parent $Model } else { Join-Path $RepoRoot "build" }
+$lab = Get-LabContext -ModelPath $Model
+if (-not $Name) { $Name = $lab.control_node }
+$Switch = $lab.ctrl_switch; $Subnet = $lab.ctrl_subnet; $HostIp = $lab.host_ip
+$ip = $lab.control_ip
+$IPCidr = "$ip/$($Subnet.Split('/')[1])"
 
 # --- ネットワーク ---
-Ensure-NatNetwork -SwitchName $Switch -Subnet $Subnet -HostIp $HostIp | Out-Null
+Ensure-ControlNetwork -Lab $lab | Out-Null
 Log "ネットワーク $Switch ($Subnet, gw $HostIp) を確保"
 
 # --- SSH 鍵 ---
-$sshDir = Join-Path $RepoRoot "build\ssh"
+$sshDir = Join-Path $buildDir "ssh"
 New-Item -ItemType Directory -Force -Path $sshDir | Out-Null
 $key = Join-Path $sshDir "id_ed25519"
 $pub = "$key.pub"
@@ -83,7 +84,7 @@ if (-not (Get-VM -Name $Name -ErrorAction SilentlyContinue)) {
     if ($Model -and (Test-Path $Model)) {
         try { $labSubnet = (Get-Content $Model -Raw | ConvertFrom-Json).l1.nat.subnet } catch {}
     }
-    $l2Route = "$labSubnet=10.20.0.20"   # 10.20.0.20 = L1 の CtrlNAT 側 IP (ルータ)
+    $l2Route = "$labSubnet=$($lab.l1_ip)"   # L1 の CtrlNAT 側 IP (ルータ)
 
     $seed = Join-Path $dir "$Name-seed.vhdx"
     & (Join-Path $RepoRoot "scripts\New-CloudInitSeed.ps1") `

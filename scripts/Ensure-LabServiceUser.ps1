@@ -16,12 +16,17 @@
 [CmdletBinding()]
 param(
     [string]$RepoRoot = (Split-Path -Parent $PSScriptRoot),
-    [string]$User = "nestedlab-svc",
+    [string]$ModelPath,          # 確定モデル (既定 build/resolved.json)。資格情報は同じフォルダに置く
+    [string]$User,               # 省略時は確定モデルの lab から (ラボごとに別ユーザー)
     [switch]$Remove
 )
 $ErrorActionPreference = "Stop"
 function Log($m){ Write-Host "  [svc-user] $m" -ForegroundColor DarkCyan }
-$credDir = Join-Path $RepoRoot "build"
+. (Join-Path $RepoRoot "scripts\HyperVLab.psm1.ps1")
+if (-not $ModelPath) { $ModelPath = Join-Path $RepoRoot "build\resolved.json" }
+$lab = Get-LabContext -ModelPath $ModelPath
+if (-not $User) { $User = $lab.service_user }
+$credDir = Split-Path -Parent $ModelPath
 $credFile = Join-Path $credDir "host-cred.json"
 New-Item -ItemType Directory -Force -Path $credDir | Out-Null
 
@@ -67,7 +72,7 @@ if (-not $isMember) { Add-LocalGroupMember -Group $grp -Member $User; Log "$grp 
 
 # WinRM(NTLM) はローカルアカウントでも可。UAC リモート制限の回避は不要 (Administrators かつ NTLM)。
 # 資格情報を build に保存 (gitignore)
-[ordered]@{ user = $User; password = $pw; host_addr = "10.20.0.1" } |
+[ordered]@{ user = $User; password = $pw; host_addr = $lab.host_ip } |
     ConvertTo-Json | Out-File -FilePath $credFile -Encoding utf8
 Log "資格情報を保存: $credFile"
 exit 0

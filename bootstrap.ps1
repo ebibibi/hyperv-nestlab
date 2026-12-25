@@ -21,8 +21,16 @@
   -DryRun を付けると 1 (検証/解決) のみ実行し、作成される環境のプランを表示する
   (VM は 1 台も作らない。安全な検証用)。
 
+.PARAMETER LabId
+  1 台のホストに複数のラボを置くときの識別子 (英小文字・数字・ハイフン、10 文字以内)。
+  L0 上の VM・スイッチ・サービスユーザーの名前に付き、成果物は build/<LabId>/ に分かれる。
+  省略時は従来どおりの単一ラボ。削除と状態確認にも同じ -LabId を渡す。
+
 .EXAMPLE
   .\bootstrap.ps1 -L1 l1\standard-host.yml -L2 l2\fileserver-s2d.yml -DryRun
+
+.EXAMPLE
+  .\bootstrap.ps1 -L1 l1\standard-host.yml -L2 l2\minimal-windows.yml -LabId lab2
 
 .EXAMPLE
   .\bootstrap.ps1 -L1 l1\standard-host.yml -L2 l2\fileserver-s2d.yml -VaultPassword (Read-Host -AsSecureString)
@@ -31,6 +39,7 @@
 param(
     [Parameter(Mandatory)] [string] $L1,
     [Parameter(Mandatory)] [string] $L2,
+    [string] $LabId,
     [switch] $DryRun,
     [securestring] $VaultPassword,
     [string] $Secrets = "secrets.yml",
@@ -49,6 +58,12 @@ param(
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = $PSScriptRoot
+. (Join-Path $RepoRoot "scripts\HyperVLab.psm1.ps1")
+if ($LabId) {
+    if ($PSBoundParameters.ContainsKey('BuildDir')) { throw "-LabId と -BuildDir は同時に指定できません (成果物は build/<LabId> に置きます)。" }
+    [void](Get-LabBuildDir -RepoRoot $RepoRoot -LabId $LabId)   # lab_id の書式を確かめる
+    $BuildDir = "build\$LabId"
+}
 $Resolved = Join-Path $RepoRoot "$BuildDir\resolved.json"
 
 # ---- 構築時間の計測 (フェーズ境界は Write-Step が自動でマークする) ----
@@ -89,8 +104,10 @@ function Write-ConnectionInfo {
         [Parameter(Mandatory)] [string] $AdminPassword
     )
 
-    $hostCredPath = Join-Path $RepoRoot "build\host-cred.json"
-    $sshKeyPath = Join-Path $RepoRoot "build\ssh\id_ed25519"
+    $hostCredPath = Join-Path $RepoRoot "$BuildDir\host-cred.json"
+    $sshKeyPath = Join-Path $RepoRoot "$BuildDir\ssh\id_ed25519"
+    $ctrlIp = $Model.lab.control_ip
+    $l1Ip = $Model.lab.l1_ip
     $hostCred = if (Test-Path $hostCredPath) {
         Get-Content $hostCredPath -Raw | ConvertFrom-Json
     } else {
@@ -116,22 +133,22 @@ function Write-ConnectionInfo {
 
     Write-Host ""
     Write-Host "[制御 VM]" -ForegroundColor Cyan
-    Write-Host "  接続先     : 10.20.0.10:22"
+    Write-Host "  接続先     : ${ctrlIp}:22"
     Write-Host "  実行元     : L0 物理ホスト"
     Write-Host "  プロトコル : SSH 公開鍵認証"
     Write-Host "  ユーザー   : labadmin"
     Write-Host ("  秘密鍵     : {0}" -f $sshKeyPath)
-    Write-Host ("  接続例     : ssh -i `"{0}`" labadmin@10.20.0.10" -f $sshKeyPath)
+    Write-Host ("  接続例     : ssh -i `"{0}`" labadmin@{1}" -f $sshKeyPath, $ctrlIp)
 
     Write-Host ""
     Write-Host ("[L1: {0}]" -f $Model.l1.name) -ForegroundColor Cyan
-    Write-Host "  接続先     : 10.20.0.20:5985"
+    Write-Host "  接続先     : ${l1Ip}:5985"
     Write-Host "  実行元     : L0 物理ホストまたは制御 VM"
     Write-Host "  プロトコル : WinRM / HTTP / NTLM"
     Write-Host "  ユーザー   : Administrator"
     Write-Host ("  パスワード : {0}" -f $AdminPassword)
-    Write-Host "  接続例     : Enter-PSSession -ComputerName 10.20.0.20 -Authentication Negotiate -Credential (Get-Credential 'Administrator')"
-    Write-Host "  RDP (画面) : L0 から直接 → mstsc /v:10.20.0.20 (Administrator / 上記パスワード)"
+    Write-Host "  接続例     : Enter-PSSession -ComputerName $l1Ip -Authentication Negotiate -Credential (Get-Credential 'Administrator')"
+    Write-Host "  RDP (画面) : L0 から直接 → mstsc /v:$l1Ip (Administrator / 上記パスワード)"
 
     Write-Host ""
     Write-Host "[Hyper-V マネージャーで L2 VM を操作]" -ForegroundColor Cyan
@@ -149,7 +166,7 @@ function Write-ConnectionInfo {
         Write-Host "     L2 VM    : なし"
     }
     Write-Host "  ※ L2 の電源・設定・コンソール操作は L1 内の Hyper-V マネージャーで行います。"
-    Write-Host "  ※ GUI を快適に使うなら RDP チェーン: L0→L1 (mstsc /v:10.20.0.20)→ L1 内から L2 へ mstsc /v:<L2 IP>"
+    Write-Host "  ※ GUI を快適に使うなら RDP チェーン: L0→L1 (mstsc /v:$l1Ip)→ L1 内から L2 へ mstsc /v:<L2 IP>"
     Write-Host "     (RDP は L1/L2 とも既定で有効化済み。L2 は LabNAT 隔離のため必ず L1 の中から接続)"
 
     foreach ($vm in @($Model.vms)) {
@@ -224,7 +241,17 @@ Write-Ok "Python: $Python"
 # ---------------------------------------------------------------- 2. 検証 + 3. 解決
 Write-Step "検証 + 解決 (tools/resolve.py)"
 $resolveScript = Join-Path $RepoRoot "tools\resolve.py"
-& $Python $resolveScript --l1 $L1Path --l2 $L2Path --out $Resolved
+$labArgs = @()
+if ($LabId) {
+    $labArgs = @("--lab-id", $LabId)
+    # ホストが既に使っているサブネットを避ける。自分のスイッチが残っていれば、その番号を使い続ける。
+    $ownAlias = "vEthernet ($LabId-CtrlNAT)"
+    foreach ($addr in @(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue)) {
+        if ($addr.InterfaceAlias -ne $ownAlias) { $labArgs += @("--avoid-subnet", "$($addr.IPAddress)/$($addr.PrefixLength)") }
+        elseif ($addr.PrefixOrigin -ne 'WellKnown') { $labArgs += @("--ctrl-subnet", ($addr.IPAddress -replace '\.\d+$', '.0/24')) }
+    }
+}
+& $Python $resolveScript --l1 $L1Path --l2 $L2Path --out $Resolved @labArgs
 if ($LASTEXITCODE -ne 0) { Fail "設定の検証/解決に失敗しました。上のエラーを修正してください。" }
 Write-Ok "確定モデル: $Resolved"
 
@@ -232,6 +259,7 @@ Write-Ok "確定モデル: $Resolved"
 $model = Get-Content $Resolved -Raw | ConvertFrom-Json
 Write-Host ""
 Write-Host "----------------- 構築プラン -----------------" -ForegroundColor Magenta
+if ($LabId) { Write-Host ("ラボ      : {0}  制御ネットワーク={1} ({2})  制御VM={3}" -f $LabId, $model.lab.ctrl_switch, $model.lab.ctrl_subnet, $model.lab.control_node) }
 Write-Host ("L1 ホスト : {0}  (vCPU {1} / {2}GB / nested={3})" -f $model.l1.name, $model.l1.cpu, $model.l1.memory_gb, $model.l1.nested)
 Write-Host ("NAT       : {0}  subnet={1}  gw={2}" -f $model.l1.nat.switch, $model.l1.nat.subnet, $model.l1.nat.host_ip)
 if ($model.domain) { Write-Host ("ドメイン  : {0} (NetBIOS {1})" -f $model.domain.fqdn, $model.domain.netbios) }
@@ -316,9 +344,9 @@ Write-Ok "L1 ホスト準備完了"
 
 # ---------------------------------------------------------------- 4b. ホスト WinRM
 Write-Step "ホスト(L0) WinRM を制御 VM から操作可能な状態へ収束"
-& (Join-Path $RepoRoot "scripts\Ensure-HostWinRM.ps1")
+& (Join-Path $RepoRoot "scripts\Ensure-HostWinRM.ps1") -CtrlSubnet $model.lab.ctrl_subnet -LabId $LabId
 if ($LASTEXITCODE -ne 0) { Fail "ホスト WinRM の収束に失敗しました。" }
-& (Join-Path $RepoRoot "scripts\Ensure-LabServiceUser.ps1") -RepoRoot $RepoRoot
+& (Join-Path $RepoRoot "scripts\Ensure-LabServiceUser.ps1") -RepoRoot $RepoRoot -ModelPath $Resolved
 if ($LASTEXITCODE -ne 0) { Fail "ラボ用サービスユーザーの作成に失敗しました。" }
 Write-Ok "ホスト WinRM 準備完了"
 
@@ -339,9 +367,9 @@ Write-Ok "本線疎通 OK"
 # ---------------------------------------------------------------- 4d2. L1 を CtrlNAT へ + WinRM
 # golden 由来の L1 は CtrlNAT 未接続 / 静的 IP 未設定 / WinRM 未構成のため、制御 VM から
 # 到達できない。PowerShell Direct (VMBus) で L1 内に静的 IP と WinRM を焼き込み、以降の
-# Ansible (setup_l1 等) が L1 (10.20.0.20) を WinRM で叩けるようにする。
+# Ansible (setup_l1 等) が L1 を WinRM で叩けるようにする。
 Write-Step "L1 を CtrlNAT に接続し 静的IP/WinRM を構成 (PowerShell Direct)"
-& (Join-Path $RepoRoot "scripts\Initialize-L1Network.ps1") -L1Password $GoldenAdminPassword
+& (Join-Path $RepoRoot "scripts\Initialize-L1Network.ps1") -ModelPath $Resolved -L1Password $GoldenAdminPassword
 if ($LASTEXITCODE -ne 0) { Fail "L1 ネットワーク/WinRM の構成に失敗しました。" }
 Write-Ok "L1 到達性 (CtrlNAT/WinRM) 準備完了"
 
@@ -356,7 +384,7 @@ Write-Ok "L1 内ネットワーク準備完了"
 
 # ---------------------------------------------------------------- 4f. L1 ラボストア
 Write-Step "L1 にラボストア(L:)を増設・初期化 (golden/L2 の置き場)"
-& (Join-Path $RepoRoot "scripts\Add-L1LabStore.ps1") -L1Password $GoldenAdminPassword
+& (Join-Path $RepoRoot "scripts\Add-L1LabStore.ps1") -ModelPath $Resolved -L1Password $GoldenAdminPassword
 if ($LASTEXITCODE -ne 0) { Fail "L1 ラボストアの構成に失敗しました。" }
 Write-Ok "ラボストア準備完了"
 
@@ -381,7 +409,7 @@ if ($model.vms | Where-Object { $_.os -match 'ubuntu|debian|linux' }) {
 }
 $delivery = @($delivery | Select-Object -Unique)
 if ($delivery) {
-    & (Join-Path $RepoRoot "scripts\Copy-GoldenToL1.ps1") -Source $delivery -L1Password $GoldenAdminPassword
+    & (Join-Path $RepoRoot "scripts\Copy-GoldenToL1.ps1") -ModelPath $Resolved -Source $delivery -L1Password $GoldenAdminPassword
     if ($LASTEXITCODE -ne 0) { Fail "ベースイメージの L1 配送に失敗しました。" }
 }
 Write-Ok "イメージ配送完了"

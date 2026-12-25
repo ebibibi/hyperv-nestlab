@@ -33,6 +33,7 @@
 [CmdletBinding()]
 param(
     [string]$VMName,
+    [string]$ModelPath,        # 確定モデル (既定 build/resolved.json)
     [string[]]$Source,
     [string]$DestDir = "L:\images",
     [string]$L1User = "Administrator",
@@ -45,8 +46,8 @@ function Log($m){ Write-Host "  [golden] $m" -ForegroundColor DarkCyan }
 
 # --- 既定値の解決 ---
 if (-not $VMName) {
-    $model = Join-Path $RepoRoot "build\resolved.json"
-    if (Test-Path $model) { $VMName = (Get-Content $model -Raw | ConvertFrom-Json).l1.name }
+    if (-not $ModelPath) { $ModelPath = Join-Path $RepoRoot "build\resolved.json" }
+    if (Test-Path $ModelPath) { $VMName = (Get-Content $ModelPath -Raw | ConvertFrom-Json).l1.name }
     if (-not $VMName) { throw "VMName を解決できません。-VMName を指定してください。" }
 }
 if (-not $Source) {

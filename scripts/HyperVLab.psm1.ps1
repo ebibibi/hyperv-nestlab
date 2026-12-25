@@ -10,12 +10,115 @@
     - L1 内側 (Hyper-V 役割 / L2 VM / AD / クラスタ) ... Ansible が担当
 #>
 
+# lab_id 付きのラボが共有する NAT。WinNAT は 1 ホストに 1 プレフィックスしか扱えない (KB/0035)。
+$SharedNatName = "NestLab-NAT"
+$SharedNatPrefix = "10.20.0.0/16"
+
+function Get-LabBuildDir {
+    <# lab_id ごとの成果物フォルダ。lab_id 無しは従来どおり build/ 直下。 #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$RepoRoot, [string]$LabId)
+    $build = Join-Path $RepoRoot "build"
+    if (-not $LabId) { return $build }
+    # 削除対象のパスにもなるため、resolve.py と同じ規則で弾く
+    if ($LabId -cnotmatch '^[a-z0-9]([a-z0-9-]{0,8}[a-z0-9])?$' -or $LabId -in 'ssh', 'seeds') {
+        throw "lab_id '$LabId' は使えません (英小文字・数字・ハイフンで 10 文字以内、ssh と seeds は予約)。"
+    }
+    return Join-Path $build $LabId
+}
+
+function Get-LabContext {
+    <#
+      ラボの L0 側の名前とアドレス (確定モデルの lab)。モデルが無い / lab を持たない古いモデルでは、
+      LabId から決まる名前と、lab_id 無しのときだけ従来の固定アドレスを返す。
+    #>
+    [CmdletBinding()]
+    param([string]$ModelPath, [string]$LabId)
+    if ($ModelPath -and (Test-Path $ModelPath)) {
+        $lab = (Get-Content $ModelPath -Raw -Encoding UTF8 | ConvertFrom-Json).lab
+        if ($lab) { return $lab }
+    }
+    $prefix = if ($LabId) { "$LabId-" } else { "" }
+    $context = [ordered]@{
+        id = $LabId; control_node = "${prefix}nested-lab-ctrl"; ctrl_switch = "${prefix}CtrlNAT"
+        service_user = if ($LabId) { "nestedlab-$LabId" } else { "nestedlab-svc" }
+    }
+    if (-not $LabId) {
+        $context.ctrl_subnet = "10.20.0.0/24"; $context.host_ip = "10.20.0.1"
+        $context.control_ip = "10.20.0.10"; $context.l1_ip = "10.20.0.20"
+    }
+    return [pscustomobject]$context
+}
+
+function Remove-LabBuild {
+    <# ラボの成果物を消す。build/ 直下の中にある他のラボ (build/<lab_id>) は残す。 #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)][string]$BuildDir)
+    if (-not (Test-Path $BuildDir)) { return }
+    Get-ChildItem $BuildDir -Force |
+        Where-Object { -not ($_.PSIsContainer -and (Test-Path (Join-Path $_.FullName "resolved.json"))) } |
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue
+    if (-not (Get-ChildItem $BuildDir -Force)) { Remove-Item $BuildDir -Force }
+}
+
+function Test-SubnetWithin {
+    <# IPv4 の Inner (CIDR) が Outer (CIDR) に収まるか。 #>
+    param([Parameter(Mandatory)][string]$Inner, [Parameter(Mandatory)][string]$Outer)
+    $innerAddr, $innerLen = $Inner.Split('/'); $outerAddr, $outerLen = $Outer.Split('/')
+    if ([int]$innerLen -lt [int]$outerLen) { return $false }
+    $a = ([ipaddress]$innerAddr).GetAddressBytes(); $b = ([ipaddress]$outerAddr).GetAddressBytes()
+    for ($bit = 0; $bit -lt [int]$outerLen; $bit++) {
+        $byte = [math]::Floor($bit / 8); $mask = 128 -shr ($bit % 8)
+        if (($a[$byte] -band $mask) -ne ($b[$byte] -band $mask)) { return $false }
+    }
+    return $true
+}
+
+function Ensure-Nat {
+    <#
+      Subnet を変換する NAT を用意する。既存の NAT が Subnet を含んでいればそれを使う。
+      Prefix の内側だけの狭い NAT (lab_id 無しのラボの CtrlNAT-NAT) は、広い NAT に置き換える。
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][string]$Prefix,
+        [Parameter(Mandatory)][string]$Subnet
+    )
+    $nats = @(Get-NetNat -ErrorAction SilentlyContinue | Where-Object { $_.InternalIPInterfaceAddressPrefix })
+    if ($nats | Where-Object { Test-SubnetWithin -Inner $Subnet -Outer $_.InternalIPInterfaceAddressPrefix }) { return $false }
+
+    $narrow = @($nats | Where-Object { Test-SubnetWithin -Inner $_.InternalIPInterfaceAddressPrefix -Outer $Prefix })
+    foreach ($nat in $narrow) {
+        # 置き換えるとポート転送が消える。利用者が足したものを黙って失わない。
+        if (Get-NetNatStaticMapping -NatName $nat.Name -ErrorAction SilentlyContinue) {
+            throw "NAT '$($nat.Name)' に静的マッピングがあるため '$Name' ($Prefix) に置き換えられません。マッピングを確認してから NAT を削除してください。"
+        }
+    }
+    foreach ($nat in $narrow) {
+        Write-Host "  [nat] '$($nat.Name)' を '$Name' ($Prefix) に置き換え (既存ラボの外向き通信が一瞬切れます)" -ForegroundColor Yellow
+        Remove-NetNat -Name $nat.Name -Confirm:$false
+    }
+    New-NetNat -Name $Name -InternalIPInterfaceAddressPrefix $Prefix -ErrorAction Stop | Out-Null
+    return $true
+}
+
+function Ensure-ControlNetwork {
+    <# ラボの制御ネットワーク。lab_id があれば NAT を共有し、無ければ従来の CtrlNAT-NAT を使う。 #>
+    [CmdletBinding()]
+    param([Parameter(Mandatory)]$Lab)
+    $nat = if ($Lab.id) { @{ NatName = $SharedNatName; NatPrefix = $SharedNatPrefix } } else { @{} }
+    Ensure-NatNetwork -SwitchName $Lab.ctrl_switch -Subnet $Lab.ctrl_subnet -HostIp $Lab.host_ip @nat
+}
+
 function Ensure-NatNetwork {
     [CmdletBinding()]
     param(
         [Parameter(Mandatory)][string]$SwitchName,
         [Parameter(Mandatory)][string]$Subnet,    # e.g. 10.20.0.0/24
-        [Parameter(Mandatory)][string]$HostIp
+        [Parameter(Mandatory)][string]$HostIp,
+        [string]$NatName = "$SwitchName-NAT",
+        [string]$NatPrefix = $Subnet
     )
     $changed = $false
     $prefix = [int]($Subnet.Split('/')[1])
@@ -33,11 +136,7 @@ function Ensure-NatNetwork {
         $changed = $true
     }
 
-    $natName = "$SwitchName-NAT"
-    if (-not (Get-NetNat -Name $natName -ErrorAction SilentlyContinue)) {
-        New-NetNat -Name $natName -InternalIPInterfaceAddressPrefix $Subnet | Out-Null
-        $changed = $true
-    }
+    if (Ensure-Nat -Name $NatName -Prefix $NatPrefix -Subnet $Subnet) { $changed = $true }
     return $changed
 }
 
@@ -164,5 +263,11 @@ function Remove-NatNetwork {
     $natName = "$SwitchName-NAT"
     if (Get-NetNat -Name $natName -ErrorAction SilentlyContinue) { Remove-NetNat -Name $natName -Confirm:$false; $changed = $true }
     if (Get-VMSwitch -Name $SwitchName -ErrorAction SilentlyContinue) { Remove-VMSwitch -Name $SwitchName -Force; $changed = $true }
+    # 共有 NAT は、それを使うラボが 1 つも残っていないときだけ消す
+    if (Get-NetNat -Name $SharedNatName -ErrorAction SilentlyContinue) {
+        $inUse = Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
+            Where-Object { Test-SubnetWithin -Inner "$($_.IPAddress)/32" -Outer $SharedNatPrefix }
+        if (-not $inUse) { Remove-NetNat -Name $SharedNatName -Confirm:$false; $changed = $true }
+    }
     return $changed
 }
